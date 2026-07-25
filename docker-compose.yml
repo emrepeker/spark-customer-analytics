@@ -1,0 +1,271 @@
+x-spark-common: &spark-common
+  image: spark:3.5.6-scala2.12-java17-python3-ubuntu
+  restart: unless-stopped
+
+  environment:
+    POSTGRES_HOST: postgres-source
+    POSTGRES_PORT: "5432"
+    POSTGRES_DB: ${POSTGRES_DB}
+    POSTGRES_USER: ${POSTGRES_USER}
+    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+
+  volumes:
+    - ./spark/jobs:/opt/spark/jobs:ro
+    - ./spark/jars:/opt/spark/custom-jars:ro
+
+  networks:
+    - spark_network
+
+
+x-airflow-environment: &airflow-environment
+  AIRFLOW__CORE__EXECUTOR: LocalExecutor
+  AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+  AIRFLOW__CORE__DEFAULT_TIMEZONE: Europe/Istanbul
+  AIRFLOW__WEBSERVER__DEFAULT_UI_TIMEZONE: Europe/Istanbul
+
+  AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: >-
+    postgresql+psycopg2://airflow:airflow@airflow-db:5432/airflow
+
+  # JSON formatı spark:// protokolünün kaybolmasını engeller.
+  AIRFLOW_CONN_SPARK_STANDALONE: >-
+    {"conn_type":"spark","host":"spark://spark-master","port":7077,"extra":{"deploy-mode":"client","spark-binary":"spark-submit"}}
+
+  POSTGRES_HOST: postgres-source
+  POSTGRES_PORT: "5432"
+  POSTGRES_DB: ${POSTGRES_DB}
+  POSTGRES_USER: ${POSTGRES_USER}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+
+
+x-airflow-common: &airflow-common
+  build:
+    context: .
+    dockerfile: Dockerfile.airflow
+
+  restart: unless-stopped
+
+  environment:
+    <<: *airflow-environment
+
+  volumes:
+    - ./airflow/dags:/opt/airflow/dags:ro
+    - ./airflow/logs:/opt/airflow/logs
+    - ./spark/jobs:/opt/spark/jobs:ro
+    - ./spark/jars:/opt/spark/custom-jars:ro
+
+  networks:
+    - spark_network
+
+
+services:
+  spark-master:
+    <<: *spark-common
+
+    container_name: spark_master
+    hostname: spark-master
+
+    command:
+      - /opt/spark/bin/spark-class
+      - org.apache.spark.deploy.master.Master
+      - --host
+      - spark-master
+      - --port
+      - "7077"
+      - --webui-port
+      - "8080"
+
+    ports:
+      - "7077:7077"
+      - "9090:8080"
+
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/', timeout=2).read()"
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+
+
+  spark-worker-1:
+    <<: *spark-common
+
+    container_name: spark_worker_1
+    hostname: spark-worker-1
+
+    command:
+      - /opt/spark/bin/spark-class
+      - org.apache.spark.deploy.worker.Worker
+      - --cores
+      - "1"
+      - --memory
+      - "1G"
+      - --webui-port
+      - "8081"
+      - spark://spark-master:7077
+
+    depends_on:
+      spark-master:
+        condition: service_healthy
+
+    ports:
+      - "9091:8081"
+
+
+  spark-worker-2:
+    <<: *spark-common
+
+    container_name: spark_worker_2
+    hostname: spark-worker-2
+
+    command:
+      - /opt/spark/bin/spark-class
+      - org.apache.spark.deploy.worker.Worker
+      - --cores
+      - "1"
+      - --memory
+      - "1G"
+      - --webui-port
+      - "8081"
+      - spark://spark-master:7077
+
+    depends_on:
+      spark-master:
+        condition: service_healthy
+
+    ports:
+      - "9092:8081"
+
+
+  postgres-source:
+    image: postgres:16
+    container_name: spark_postgres_source
+    hostname: postgres-source
+    restart: unless-stopped
+
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+
+    ports:
+      - "5435:5432"
+
+    volumes:
+      - postgres_source_data:/var/lib/postgresql/data
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 5s
+
+    networks:
+      - spark_network
+
+
+  airflow-db:
+    image: postgres:16
+    container_name: spark_airflow_db
+    hostname: airflow-db
+    restart: unless-stopped
+
+    environment:
+      POSTGRES_DB: airflow
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+
+    volumes:
+      - airflow_db_data:/var/lib/postgresql/data
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U airflow -d airflow
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 5s
+
+    networks:
+      - spark_network
+
+
+  airflow-init:
+    <<: *airflow-common
+
+    container_name: spark_airflow_init
+    restart: "no"
+
+    depends_on:
+      airflow-db:
+        condition: service_healthy
+
+    environment:
+      <<: *airflow-environment
+      _AIRFLOW_DB_MIGRATE: "true"
+      _AIRFLOW_WWW_USER_CREATE: "true"
+      _AIRFLOW_WWW_USER_USERNAME: airflow
+      _AIRFLOW_WWW_USER_PASSWORD: airflow
+
+    command: version
+
+
+  airflow-webserver:
+    <<: *airflow-common
+
+    container_name: spark_airflow_webserver
+    hostname: airflow-webserver
+    command: webserver
+
+    depends_on:
+      airflow-db:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+
+    ports:
+      - "8081:8080"
+
+
+  airflow-scheduler:
+    <<: *airflow-common
+
+    container_name: spark_airflow_scheduler
+    hostname: airflow-scheduler
+    command: scheduler
+
+    depends_on:
+      airflow-db:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+      spark-master:
+        condition: service_healthy
+      postgres-source:
+        condition: service_healthy
+
+    ports:
+      - "4041:4040"
+
+    expose:
+      - "7078"
+      - "7079"
+
+
+volumes:
+  postgres_source_data:
+  airflow_db_data:
+
+
+networks:
+  spark_network:
+    name: spark_customer_network
+    driver: bridge
